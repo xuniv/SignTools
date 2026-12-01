@@ -332,6 +332,20 @@ func TestDecryptAPIAutomaticLicenseRepairRunsAtMostOnce(t *testing.T) {
 			} else if test.name != "model mismatch never fetches" && !strings.Contains(task.Error, "missing personalized SINF") {
 				t.Fatalf("license error was hidden or falsely called a model mismatch: %s", task.Error)
 			}
+			if task.State == "failed" && calls == 1 {
+				data, err := json.Marshal(task.Result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var recovery struct {
+					Session  string         `json:"session"`
+					Account  *store.Account `json:"account"`
+					Artifact any            `json:"artifact"`
+				}
+				if err := json.Unmarshal(data, &recovery); err != nil || recovery.Session != "updated-server-sealed-account" || recovery.Account == nil || recovery.Account.ID != "account" || recovery.Artifact != nil {
+					t.Fatalf("failed decrypt lost the refreshed account or exposed a partial artifact: %s", data)
+				}
+			}
 		})
 	}
 }

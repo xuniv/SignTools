@@ -4,9 +4,9 @@ import { Check, ChevronLeft, ChevronRight, Download, Loader2, Search } from "luc
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./components/ui/dialog";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
-import { request } from "./lib/api";
+import { accountRequest } from "./lib/store-session";
 import { compactDate, storeTitle, type StoreApp, type StoreVersion } from "./lib/store";
-import type { VaultAccount } from "./lib/vault";
+import type { AccountSessionUpdate, VaultAccount } from "./lib/vault";
 const PAGE_SIZE = 20;
 const cache = new Map<string, { versions: StoreVersion[]; loaded: Set<string>; time: number }>();
 export function VersionsDialog({
@@ -22,7 +22,7 @@ export function VersionsDialog({
   account?: VaultAccount;
   owner: string;
   onClose: () => void;
-  onSession: (session: string, account: VaultAccount) => Promise<void>;
+  onSession: () => Promise<void>;
   onDownload: (app: StoreApp, id: string, version?: StoreVersion) => Promise<void>;
   busy: boolean;
 }) {
@@ -41,8 +41,7 @@ export function VersionsDialog({
     if (!app || !account) return;
     const controller = new AbortController();
     let alive = true;
-    const key = `${account.id}:${app.id}`;
-    let session = account.session;
+    const key = `${owner}:${account.id}:${account.country}:${account.storefront}:${app.id}`;
     setQuery("");
     setPage(0);
     setSelected("");
@@ -53,18 +52,19 @@ export function VersionsDialog({
     setLoading(!reusable);
     setHydrating(false);
     const call = async (operation: string, fields: Record<string, unknown>) => {
-      const result = await request<{ versions?: StoreVersion[]; session?: string }>(`/api/store/${operation}`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientId: owner, session, appId: app.id, bundleId: app.bundleId, ...fields }),
-      });
-      if (!alive) throw new DOMException("Closed", "AbortError");
-      if (result.session) {
-        session = result.session;
-        await sessionRef.current(session, account);
+      try {
+        // accountRequest commits returned state before surfacing an operation
+        // error or considering whether this dialog is still visible.
+        return await accountRequest<AccountSessionUpdate & { versions?: StoreVersion[] }>(
+          `/api/store/${operation}`,
+          account,
+          owner,
+          { appId: app.id, bundleId: app.bundleId, ...fields },
+          { signal: controller.signal },
+        );
+      } finally {
+        await sessionRef.current();
       }
-      return result;
     };
     void (async () => {
       try {
@@ -78,7 +78,8 @@ export function VersionsDialog({
         const pending = entry.versions.filter((item) => !entry.loaded.has(item.id));
         setHydrating(!!pending.length);
         // Each request contains at most one page. The server bounds its own metadata concurrency.
-        // Hydrate the visible page first, then continue in order; closing aborts the current batch.
+        // Hydrate the visible page first. Closing stops queued batches while a
+        // sent batch finishes saving any returned account state.
         for (let offset = 0; offset < pending.length && alive; offset += PAGE_SIZE) {
           const batch = pending.slice(offset, offset + PAGE_SIZE);
           const response = await call("version-metadata-batch", { versionIds: batch.map((item) => item.id) });
@@ -112,7 +113,7 @@ export function VersionsDialog({
       alive = false;
       controller.abort();
     };
-  }, [app?.id, account?.id, owner]);
+  }, [app?.id, account?.id, account?.country, account?.storefront, owner]);
   const filtered = versions.filter((item) =>
     [item.version, item.name, item.id].join(" ").toLowerCase().includes(query.toLowerCase()),
   );

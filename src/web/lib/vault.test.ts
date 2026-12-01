@@ -5,14 +5,18 @@ import {
   createBackup,
   loadAccounts,
   loadModels,
+  removeAccount,
   restoreBackup,
   saveAccount,
+  saveAuthenticatedAccount,
   saveModel,
+  updateAccountSession,
   type StorageLike,
+  type VaultAccount,
 } from "./vault";
 
 class MemoryStorage implements StorageLike {
-  values = new Map<string, string>();
+  constructor(public values = new Map<string, string>()) {}
   get length() {
     return this.values.size;
   }
@@ -29,6 +33,122 @@ class MemoryStorage implements StorageLike {
     this.values.delete(key);
   }
 }
+
+const sessionAccount = (revision = 1, fields: Partial<VaultAccount> = {}): VaultAccount => ({
+  id: "local-one",
+  accountId: "server-one",
+  email: "one@example.test",
+  name: "One",
+  country: "US",
+  storefront: "143441",
+  session: "sealed-session-" + revision,
+  sessionId: "lineage-one",
+  revision,
+  ...fields,
+});
+const sessionUpdate = (value: VaultAccount) => ({
+  session: value.session,
+  account: { ...value, id: value.accountId },
+});
+
+describe("sealed account session updates", () => {
+  test("keeps the highest revision when concurrent tabs complete out of order", async () => {
+    const firstTab = new MemoryStorage();
+    const secondTab = new MemoryStorage(firstTab.values);
+    const owner = clientId(firstTab);
+    const original = sessionAccount();
+    await saveAccount(original, firstTab);
+    await Promise.all([
+      updateAccountSession(original, sessionUpdate(sessionAccount(9)), owner, firstTab),
+      updateAccountSession(original, sessionUpdate(sessionAccount(3)), owner, secondTab),
+    ]);
+    expect((await loadAccounts(firstTab))[0]?.revision).toBe(9);
+    expect(await updateAccountSession(original, sessionUpdate(sessionAccount(2)), owner, secondTab)).toBe(false);
+    expect((await loadAccounts(firstTab))[0]?.session).toBe("sealed-session-9");
+    expect([...firstTab.values.values()].join("")).not.toContain("sealed-session-9");
+  });
+
+  test("adopts a newer canonical lineage for the same server account without rolling it back", async () => {
+    const store = new MemoryStorage();
+    const owner = clientId(store);
+    const original = sessionAccount(100);
+    await saveAccount(original, store);
+    expect(
+      await updateAccountSession(
+        original,
+        sessionUpdate(sessionAccount(102, { sessionId: "canonical" })),
+        owner,
+        store,
+      ),
+    ).toBe(true);
+    expect(await updateAccountSession(original, sessionUpdate(sessionAccount(101)), owner, store)).toBe(false);
+    expect((await loadAccounts(store))[0]).toMatchObject({ id: original.id, sessionId: "canonical", revision: 102 });
+  });
+
+  test("isolates accounts and never recreates a removed credential record", async () => {
+    const store = new MemoryStorage();
+    const owner = clientId(store);
+    const original = sessionAccount();
+    const other = sessionAccount(1, { id: "local-two", accountId: "server-two", email: "two@example.test" });
+    await Promise.all([saveAccount(original, store), saveAccount(other, store)]);
+    expect(await updateAccountSession(original, sessionUpdate({ ...other, revision: 30 }), owner, store)).toBe(false);
+    expect((await loadAccounts(store)).find((item) => item.id === original.id)?.revision).toBe(1);
+    await removeAccount(original.id, store);
+    expect(await updateAccountSession(original, sessionUpdate(sessionAccount(40)), owner, store)).toBe(false);
+    expect((await loadAccounts(store)).map((item) => item.id)).toEqual([other.id]);
+  });
+
+  test("migrates an old backup using its exact predecessor and rejects another browser owner", async () => {
+    const store = new MemoryStorage();
+    const owner = clientId(store);
+    const original = sessionAccount(1, { accountId: undefined, sessionId: undefined, revision: undefined });
+    await saveAccount(original, store);
+    expect(
+      await updateAccountSession(original, sessionUpdate(sessionAccount(20)), "another-browser-owner", store),
+    ).toBe(false);
+    expect(await updateAccountSession(original, sessionUpdate(sessionAccount(20)), owner, store)).toBe(true);
+    expect(await updateAccountSession(original, { session: "legacy-stale-session" }, owner, store)).toBe(false);
+    expect((await loadAccounts(store))[0]).toMatchObject({ accountId: "server-one", revision: 20 });
+  });
+
+  test("a delayed login response cannot overwrite a newer rotation", async () => {
+    const store = new MemoryStorage();
+    const owner = clientId(store);
+    const original = sessionAccount(80);
+    await saveAccount(original, store);
+    const login = sessionAccount(70, { sessionId: "older-login" });
+    const saved = await saveAuthenticatedAccount(
+      { session: login.session, account: { ...login, id: login.accountId! } },
+      owner,
+      store,
+    );
+    expect(saved.session).toBe(original.session);
+    expect((await loadAccounts(store))[0]?.revision).toBe(80);
+  });
+
+  test("login keeps a stable local account when Apple corrects its country", async () => {
+    const store = new MemoryStorage();
+    const owner = clientId(store);
+    const original = sessionAccount(80);
+    await saveAccount(original, store);
+    const login = sessionAccount(81, { country: "KR", storefront: "143466" });
+    const saved = await saveAuthenticatedAccount(
+      { session: login.session, account: { ...login, id: login.accountId! } },
+      owner,
+      store,
+    );
+    expect(saved).toMatchObject({ id: original.id, country: "KR", revision: 81 });
+    expect(await loadAccounts(store)).toHaveLength(1);
+    const different = { ...login, accountId: "another-server-identity", revision: 82 };
+    const added = await saveAuthenticatedAccount(
+      { session: different.session, account: { ...different, id: different.accountId } },
+      owner,
+      store,
+    );
+    expect(added.id).not.toBe(original.id);
+    expect(await loadAccounts(store)).toHaveLength(2);
+  });
+});
 
 describe("browser account and model vault", () => {
   test("concurrent account and model saves preserve every record", async () => {

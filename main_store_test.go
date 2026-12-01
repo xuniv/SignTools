@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"SignTools/src/library"
 	"SignTools/src/store"
 	"SignTools/src/tasks"
 
@@ -21,6 +23,10 @@ type testStoreAPI struct{ calls []string }
 
 func (s *testStoreAPI) Login(context.Context, store.LoginRequest) (store.LoginResponse, error) {
 	s.calls = append(s.calls, "login")
+	return store.LoginResponse{Session: "sealed-fixture", Requires2FA: true}, nil
+}
+func (s *testStoreAPI) Rotate(context.Context, store.RotateRequest) (store.LoginResponse, error) {
+	s.calls = append(s.calls, "rotate")
 	return store.LoginResponse{Session: "sealed-fixture", Requires2FA: true}, nil
 }
 func (s *testStoreAPI) Execute(_ context.Context, operation string, _ store.Request) (store.Response, error) {
@@ -49,7 +55,7 @@ func storeTestRouter(t *testing.T) (*echo.Echo, *testStoreAPI) {
 }
 func TestStoreRoutesRequireAuthenticationAndOrigin(t *testing.T) {
 	e, api := storeTestRouter(t)
-	for _, path := range []string{"info", "countries", "login", "search", "purchases", "purchase", "versions", "version-metadata", "version-metadata-batch", "repair", "download"} {
+	for _, path := range []string{"info", "countries", "login", "rotate", "search", "purchases", "purchase", "versions", "version-metadata", "version-metadata-batch", "repair", "download"} {
 		method := http.MethodPost
 		if path == "info" || path == "countries" {
 			method = http.MethodGet
@@ -80,7 +86,7 @@ func TestStoreRoutesRequireAuthenticationAndOrigin(t *testing.T) {
 }
 func TestStoreRoutesDispatchExactOperationsAndTwoFactorChallenge(t *testing.T) {
 	e, api := storeTestRouter(t)
-	for _, operation := range []string{"login", "search", "purchases", "purchase", "versions", "version-metadata", "version-metadata-batch"} {
+	for _, operation := range []string{"login", "rotate", "search", "purchases", "purchase", "versions", "version-metadata", "version-metadata-batch"} {
 		request := httptest.NewRequest(http.MethodPost, "https://signtools.test/api/store/"+operation, strings.NewReader(`{"clientId":"browser_fixture_123456","session":"sealed-fixture"}`))
 		request.Header.Set("Authorization", "fixture")
 		request.Header.Set("Content-Type", "application/json")
@@ -93,11 +99,11 @@ func TestStoreRoutesDispatchExactOperationsAndTwoFactorChallenge(t *testing.T) {
 		if recorder.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal("session response was cacheable")
 		}
-		if operation == "login" && !strings.Contains(recorder.Body.String(), `"requires2FA":true`) {
+		if (operation == "login" || operation == "rotate") && !strings.Contains(recorder.Body.String(), `"requires2FA":true`) {
 			t.Fatal("2FA challenge was hidden")
 		}
 	}
-	if strings.Join(api.calls, ",") != "login,search,purchases,purchase,versions,version-metadata,version-metadata-batch" {
+	if strings.Join(api.calls, ",") != "login,rotate,search,purchases,purchase,versions,version-metadata,version-metadata-batch" {
 		t.Fatalf("operation dispatch changed: %v", api.calls)
 	}
 }
@@ -233,6 +239,103 @@ func TestStoreDecoderReports413ForKnownAndStreamedOversizeBodies(t *testing.T) {
 			if !errors.As(err, &httpErr) || httpErr.Code != http.StatusRequestEntityTooLarge {
 				t.Fatalf("oversize JSON did not return 413: %v", err)
 			}
+		}
+	}
+}
+
+type failedStoreAPI struct {
+	testStoreAPI
+	canceled bool
+}
+
+func failedStoreAccount() store.Account {
+	return store.Account{ID: "synthetic-account", Email: "one@example.test", Country: "FR", SessionID: "synthetic-session-lineage", Revision: 1800000000000}
+}
+func (*failedStoreAPI) Login(context.Context, store.LoginRequest) (store.LoginResponse, error) {
+	return store.LoginResponse{Session: "sealed-updated-fixture", Account: failedStoreAccount()}, errors.New("Synthetic login failure")
+}
+func (*failedStoreAPI) Rotate(context.Context, store.RotateRequest) (store.LoginResponse, error) {
+	return store.LoginResponse{Session: "sealed-updated-fixture", Account: failedStoreAccount()}, errors.New("Synthetic rotation failure")
+}
+func (*failedStoreAPI) Execute(context.Context, string, store.Request) (store.Response, error) {
+	account := failedStoreAccount()
+	return store.Response{Session: "sealed-updated-fixture", Account: &account}, errors.New("Synthetic operation failure")
+}
+func (s *failedStoreAPI) Download(context.Context, store.Request, store.Progress) (store.DownloadResult, error) {
+	result := store.DownloadResult{Session: "sealed-updated-fixture", Account: failedStoreAccount(), Artifact: library.Artifact{ID: "rejected-artifact"}}
+	if s.canceled {
+		return result, context.Canceled
+	}
+	return result, errors.New("Synthetic download failure")
+}
+func (s *failedStoreAPI) Repair(ctx context.Context, _ store.RepairRequest, progress store.Progress) (store.DownloadResult, error) {
+	return s.Download(ctx, store.Request{}, progress)
+}
+
+func TestStoreFailuresReturnAccountUpdatesInTheStandardEnvelope(t *testing.T) {
+	e, _ := storeTestRouter(t)
+	store.Default = &failedStoreAPI{}
+	for _, path := range []string{"login", "rotate", "purchase"} {
+		request := httptest.NewRequest(http.MethodPost, "https://signtools.test/api/store/"+path, strings.NewReader(`{"clientId":"browser_fixture_123456","session":"sealed-fixture"}`))
+		request.Header.Set("Authorization", "fixture")
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Origin", "https://signtools.test")
+		recorder := httptest.NewRecorder()
+		e.ServeHTTP(recorder, request)
+		var response struct {
+			Message string        `json:"message"`
+			Session string        `json:"session"`
+			Account store.Account `json:"account"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		if recorder.Code != http.StatusBadRequest || response.Message == "" || response.Session != "sealed-updated-fixture" || response.Account.Revision != failedStoreAccount().Revision || recorder.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s dropped its account update: %d %s", path, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestFailedAndCanceledStoreTasksRetainOnlyAccountRecovery(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		for _, path := range []string{"download", "repair"} {
+			t.Run(path+fmt.Sprint(canceled), func(t *testing.T) {
+				e, _ := storeTestRouter(t)
+				store.Default = &failedStoreAPI{canceled: canceled}
+				previous := tasks.Default
+				manager := tasks.New(1)
+				tasks.Default = manager
+				t.Cleanup(func() { tasks.Default = previous })
+				request := httptest.NewRequest(http.MethodPost, "https://signtools.test/api/store/"+path, strings.NewReader(`{"clientId":"browser_fixture_123456","session":"sealed-fixture","sessions":["sealed-fixture"],"artifactId":"synthetic-artifact"}`))
+				request.Header.Set("Authorization", "fixture")
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Origin", "https://signtools.test")
+				recorder := httptest.NewRecorder()
+				e.ServeHTTP(recorder, request)
+				if recorder.Code != http.StatusAccepted {
+					t.Fatalf("task failed to queue: %s", recorder.Body.String())
+				}
+				var created tasks.Task
+				if err := json.Unmarshal(recorder.Body.Bytes(), &created); err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					current, _ := manager.Get("browser_fixture_123456", created.ID)
+					if current.State == "failed" || current.State == "cancelled" {
+						encoded, err := json.Marshal(current.Result)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !strings.Contains(string(encoded), "sealed-updated-fixture") || !strings.Contains(string(encoded), "synthetic-account") || strings.Contains(string(encoded), "rejected-artifact") || strings.Contains(string(encoded), `"artifact"`) {
+							t.Fatalf("unsafe or missing task recovery: %s", encoded)
+						}
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				t.Fatal("synthetic failed task did not finish")
+			})
 		}
 	}
 }

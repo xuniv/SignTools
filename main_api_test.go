@@ -44,12 +44,17 @@ func TestOriginalAppIdentitySurvivesSignedIdentifier(t *testing.T) {
 	defer storage.Apps.Delete(app.GetId())
 	assert.NoError(t, app.SetString(storage.AppOriginalBundleId, "com.example.original"))
 	assert.NoError(t, app.SetString(storage.AppBundleId, "com.example.profile.signed"))
+	const completed = "2026-11-17T09:10:11.123456789Z"
+	assert.NoError(t, app.SetString(storage.AppSignedAt, completed))
+	assert.NoError(t, app.ResetModTime())
 	views, err := buildAppViews()
 	assert.NoError(t, err)
 	for _, view := range views {
 		if view.Id == app.GetId() {
 			assert.Equal(t, "com.example.original", view.GroupId)
 			assert.Equal(t, "com.example.profile.signed", view.BundleId)
+			assert.Equal(t, completed, view.SignedAt)
+			assert.NotEqual(t, view.SignedAt, view.ModTime)
 			return
 		}
 	}

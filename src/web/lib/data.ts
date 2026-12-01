@@ -15,6 +15,7 @@ export interface AppItem {
   BundleId: string;
   Version: string;
   ModTime: string;
+  SignedAt?: string;
   WorkflowUrl: string;
   InstallUrl: string;
   DownloadSignedUrl: string;
@@ -124,6 +125,31 @@ export interface AppGroup {
   bundleId: string;
   versions: { version: string; variants: SignedVariant[]; builds: AppItem[] }[];
   apps: AppItem[];
+  lastSignedAt: number | null;
+}
+export const appSortOptions = [
+  { value: "signed-newest", label: "Most recently signed" },
+  { value: "signed-oldest", label: "Least recently signed" },
+  { value: "name-asc", label: "Name A–Z" },
+  { value: "name-desc", label: "Name Z–A" },
+] as const;
+export type AppSortOrder = (typeof appSortOptions)[number]["value"];
+export const defaultAppSortOrder: AppSortOrder = "signed-newest";
+const appSortPreferenceKey = "signtools.appSort";
+export function readAppSortOrder(): AppSortOrder {
+  const saved = readLocal<unknown>(appSortPreferenceKey, defaultAppSortOrder);
+  return appSortOptions.find((option) => option.value === saved)?.value || defaultAppSortOrder;
+}
+export function writeAppSortOrder(order: AppSortOrder) {
+  writeLocal(appSortPreferenceKey, order);
+}
+
+function completedSigningTime(app: AppItem): number | null {
+  // Older servers only expose ModTime; use that estimate for ready builds only.
+  // An explicit empty SignedAt means there is no known completed signing.
+  const value = app.SignedAt === undefined ? (app.Status === 1 ? app.ModTime : "") : app.SignedAt;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : null;
 }
 export function sourceFromApp(app: AppItem): UploadSource {
   return {
@@ -187,7 +213,7 @@ export function compareVersions(a: string, b: string): number {
   }
   return 0;
 }
-export function groupApps(apps: AppItem[]): AppGroup[] {
+export function groupApps(apps: AppItem[], order: AppSortOrder = defaultAppSortOrder): AppGroup[] {
   const groups = new Map<string, AppItem[]>();
   for (const app of apps) {
     const id = app.GroupId || app.BundleId || app.Name.replace(/\.ipa$/i, "").toLowerCase();
@@ -230,9 +256,23 @@ export function groupApps(apps: AppItem[]): AppGroup[] {
           };
         }),
         apps: items,
+        lastSignedAt: items.reduce<number | null>((latest, item) => {
+          const signedAt = completedSigningTime(item);
+          return signedAt === null ? latest : latest === null ? signedAt : Math.max(latest, signedAt);
+        }, null),
       };
     })
-    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    .sort((a, b) => {
+      const nameDifference = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+      const identityDifference = a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      if (order === "name-asc") return nameDifference || identityDifference;
+      if (order === "name-desc") return -nameDifference || identityDifference;
+      // Unknown signing dates belong after completed builds in either direction.
+      if (a.lastSignedAt === null) return b.lastSignedAt === null ? nameDifference || identityDifference : 1;
+      if (b.lastSignedAt === null) return -1;
+      const dateDifference = a.lastSignedAt - b.lastSignedAt;
+      return (order === "signed-oldest" ? dateDifference : -dateDifference) || nameDifference || identityDifference;
+    });
 }
 export function preferredId(items: { Id: string; Name: string }[], local: string | null, server: string): string {
   return (

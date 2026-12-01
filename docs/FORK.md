@@ -68,11 +68,15 @@ The web interface can add GitHub, Semaphore, and self-hosted builders without ed
 
 Signing profiles can be uploaded as a `.p12` certificate, its password, and either a `.mobileprovision` file or developer-account credentials. Profiles use the existing SignTools storage layout and validation. Profiles supplied by environment variables and profiles still referenced by apps cannot be removed through the browser.
 
-Preferred builder and profile IDs, theme, and external source URLs are stored in this browser's `localStorage`. Builder tokens, passwords, certificates, and server private keys are not stored there. App Store sessions and decryption models use an encrypted browser vault with a separate browser key; see [accounts, models, and backups](STORE.md). Browser preferences take priority over server defaults, and missing choices fall back to available entries.
+Preferred builder and profile IDs, app-group sorting, theme, and external source URLs are stored in this browser's `localStorage`. Plaintext builder tokens, passwords, certificates, and server private keys are not stored there. App Store sessions and decryption models use an encrypted browser vault with a separate browser key; see [accounts, models, and backups](STORE.md). Browser preferences take priority over server defaults, and missing choices fall back to available entries.
 
 ## Finding apps and using external sources
 
-The app library groups entries by the original IPA's bundle identifier, then by version. Builds made with different profiles remain visible together even when signing changes their bundle identifiers. Search and status filters help locate a particular app or signing attempt.
+The app library groups entries by the original IPA's bundle identifier, then by original version and signed bundle variant. Builds made with different profiles remain visible together even when signing changes their bundle identifiers. Search and status filters help locate a particular app or signing attempt.
+
+Groups default to **Most recently signed**, using the latest completed signing across every version and variant in the group. **Sort by** also offers **Least recently signed**, **Name A–Z**, and **Name Z–A**. Unknown signing dates follow dated groups in both signing-date orders, and equal dates use the original app name and identity for a stable order. Search and status filters retain the group's complete signing history for ordering. The browser remembers the selection, and vault backups include it; missing or invalid older preferences use the default.
+
+The server records completed signing in `SignedAt` separately from upload, rename, and queued-attempt dates. Existing signed IPA timestamps supply older history without changing files during reads, and that history is preserved before a re-sign removes the completed IPA. A queued or failed new attempt therefore does not replace its previous completion date.
 
 The Sources screen supports AltStore-compatible JSON sources, including modern `versions` arrays and legacy entries with `version` and `downloadURL`. Server defaults and sources saved in this browser appear together. Add and remove sources in the interface, browse an app's versions, and choose an IPA to sign using the existing builder and profile flow.
 
@@ -99,6 +103,8 @@ The service worker provides installability, an offline explanation, and notifica
 Set both `basic_auth.enable: true` and `extra_conf.login_page: true` to use a login page with the same configured username and password. The server issues an HttpOnly, SameSite session cookie after a successful login, marked Secure when served over HTTPS. Sessions expire after seven days and are revoked by logout, a server restart, or a credential change. API clients can continue sending HTTP Basic authorization. Without `login_page`, the existing browser HTTP Basic challenge remains in use. If Basic authentication is disabled, enabling the login-page setting does not invent a separate account system.
 
 ## Stable fork releases
+
+The `v3.1.0-4` update remains based on upstream `3.1.0`. It adds App Store token rotation and automatic renewal, coordinated encrypted session persistence, and selectable app-group ordering. The [App Store/model guide](STORE.md) records the integration pins, compatibility behavior, and protocol-review sources.
 
 Fork releases follow `v<upstream-version>-<patch>`:
 

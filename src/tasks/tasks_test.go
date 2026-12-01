@@ -95,3 +95,37 @@ func TestFailureDoesNotExposeRawCredentialError(t *testing.T) {
 		t.Fatal("safe actionable error was lost")
 	}
 }
+
+func TestCredentialRecoverySurvivesFailureAndCancellation(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "failure", true: "cancelled"}[cancelled], func(t *testing.T) {
+			m := New(1)
+			started, release := make(chan struct{}), make(chan struct{})
+			update := map[string]string{"session": "server-sealed-new-state"}
+			task := m.Start(testOwner, "fixture", "Renew then fail", func(context.Context, *Reporter) (any, error) {
+				close(started)
+				<-release
+				return WithRecovery("partial-artifact-must-not-escape", update), errors.New("private-provider-error")
+			})
+			<-started
+			if cancelled && !m.Cancel(testOwner, task.ID) {
+				t.Fatal("cancellation failed")
+			}
+			close(release)
+			result := awaitTask(t, m, task.ID)
+			if result.Result.(map[string]string)["session"] != update["session"] || strings.Contains(result.Error, "private-provider-error") {
+				t.Fatal("safe recovery state was lost or provider error leaked")
+			}
+			if cancelled && result.State != "cancelled" || !cancelled && result.State != "failed" {
+				t.Fatalf("incorrect task state %s", result.State)
+			}
+		})
+	}
+	m := New(1)
+	task := m.Start(testOwner, "fixture", "Success", func(context.Context, *Reporter) (any, error) {
+		return WithRecovery("completed-artifact", "recovery-only"), nil
+	})
+	if result := awaitTask(t, m, task.ID); result.State != "succeeded" || result.Result != "completed-artifact" {
+		t.Fatal("successful operation returned its recovery projection")
+	}
+}

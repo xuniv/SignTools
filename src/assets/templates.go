@@ -5,6 +5,7 @@ type App struct {
 	Status               int
 	Name                 string
 	ModTime              string
+	SignedAt             string
 	WorkflowUrl          string
 	InstallUrl           string
 	DownloadSignedUrl    string

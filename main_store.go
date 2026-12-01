@@ -14,6 +14,24 @@ import (
 )
 
 func storeJSON(c echo.Context, body any) error { return storeJSONLimit(c, body, 5<<20) }
+
+func storeFailure(c echo.Context, err error, session string, account *store.Account) error {
+	body := map[string]any{"message": err.Error()}
+	if session != "" {
+		body["session"] = session
+		if account != nil {
+			body["account"] = account
+		}
+	}
+	return c.JSON(http.StatusBadRequest, body)
+}
+
+func storeTaskResult(result store.DownloadResult) any {
+	if result.Session == "" {
+		return result
+	}
+	return tasks.WithRecovery(result, map[string]any{"session": result.Session, "account": result.Account})
+}
 func storeJSONLimit(c echo.Context, body any, limit int64) error {
 	c.Response().Header().Set("Cache-Control", "no-store")
 	if c.Request().ContentLength > limit {
@@ -59,7 +77,18 @@ func registerStoreRoutes(e *echo.Echo, auth echo.MiddlewareFunc) {
 		}
 		response, err := store.Default.Login(c.Request().Context(), request)
 		if err != nil {
-			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+			return storeFailure(c, err, response.Session, &response.Account)
+		}
+		return c.JSON(http.StatusOK, response)
+	}, managementOrigin)
+	g.POST("/rotate", func(c echo.Context) error {
+		var request store.RotateRequest
+		if err := storeJSON(c, &request); err != nil {
+			return err
+		}
+		response, err := store.Rotate(c.Request().Context(), request)
+		if err != nil {
+			return storeFailure(c, err, response.Session, &response.Account)
 		}
 		return c.JSON(http.StatusOK, response)
 	}, managementOrigin)
@@ -71,7 +100,7 @@ func registerStoreRoutes(e *echo.Echo, auth echo.MiddlewareFunc) {
 			}
 			response, err := store.Default.Execute(c.Request().Context(), operation, request)
 			if err != nil {
-				return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+				return storeFailure(c, err, response.Session, response.Account)
 			}
 			return c.JSON(http.StatusOK, response)
 		}, managementOrigin)
@@ -94,9 +123,9 @@ func registerStoreRoutes(e *echo.Echo, auth echo.MiddlewareFunc) {
 		task := tasks.Default.Start(request.ClientID, "ipatool-license-repair", "App Store license repair", func(ctx context.Context, reporter *tasks.Reporter) (any, error) {
 			result, err := store.RepairFromSessions(ctx, request, store.Progress{Update: func(fraction float64) { reporter.Progress(fraction * 100) }, Log: reporter.Log})
 			if err != nil {
-				return nil, tasks.PublicError(err.Error())
+				return storeTaskResult(result), tasks.PublicError(err.Error())
 			}
-			return result, nil
+			return storeTaskResult(result), nil
 		})
 		return c.JSON(http.StatusAccepted, task)
 	}, managementOrigin)
@@ -116,9 +145,9 @@ func registerStoreRoutes(e *echo.Echo, auth echo.MiddlewareFunc) {
 		task := tasks.Default.Start(request.ClientID, "ipatool-download", "App Store download", func(ctx context.Context, reporter *tasks.Reporter) (any, error) {
 			result, err := store.Default.Download(ctx, request, store.Progress{Update: func(fraction float64) { reporter.Progress(fraction * 100) }, Log: reporter.Log})
 			if err != nil {
-				return nil, tasks.PublicError(err.Error())
+				return storeTaskResult(result), tasks.PublicError(err.Error())
 			}
-			return result, nil
+			return storeTaskResult(result), nil
 		})
 		return c.JSON(http.StatusAccepted, task)
 	}, managementOrigin)

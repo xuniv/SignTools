@@ -16,6 +16,9 @@ func GetInfo() Info {
 func (*Service) Login(context.Context, LoginRequest) (LoginResponse, error) {
 	return LoginResponse{}, ErrUnavailable
 }
+func (*Service) Rotate(context.Context, RotateRequest) (LoginResponse, error) {
+	return LoginResponse{}, ErrUnavailable
+}
 func (*Service) Execute(context.Context, string, Request) (Response, error) {
 	return Response{}, ErrUnavailable
 }

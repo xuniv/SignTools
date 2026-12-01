@@ -1,10 +1,10 @@
 # IPA library, App Store accounts, and model-based decryption
 
-The IPA library, App Store account tools, and model-based decryption introduced in `3.1.0-2` gain personalized-license repair, complete automatic model selection, and richer app/version browsing in `3.1.0-3`. The source integrations use real, pinned submodules:
+The IPA library, App Store account tools, and model-based decryption introduced in `3.1.0-2` gained personalized-license repair, automatic model selection, and richer app/version browsing in `3.1.0-3`. The `3.1.0-4` update adds password-token renewal, coordinated account-state updates, and signed-app group sorting. The source integrations use pinned submodules:
 
 | Integration            | Source                                                    | Pinned revision                            |
 | ---------------------- | --------------------------------------------------------- | ------------------------------------------ |
-| App Store operations   | [majd/ipatool](https://github.com/majd/ipatool)           | `b352566155a667d8aaeabaa7ecec4966080f92ab` |
+| App Store operations   | [majd/ipatool](https://github.com/majd/ipatool)           | `3b02b4c55576562f2a55284cda9db9a4411d3067` |
 | Model-based decryption | [DrWhax/unfairplay](https://github.com/DrWhax/unfairplay) | `d7503082a59e3dcfdd3ea7a70434dcecaaaf07df` |
 
 Both submodules follow upstream `main` for deliberate maintainer updates. Normal builds use the exact recorded gitlink revisions. They do not download a newer branch during a release.
@@ -23,6 +23,10 @@ Encryption state comes from the executable's Mach-O encryption commands. **Encry
 
 The App Store screen supports multiple saved accounts. Sign in with the account's email and password, and provide an Apple two-factor code when requested. Account state is kept in the encrypted browser vault rather than an operating-system keychain or a server-side account database.
 
+Select a saved account and choose **Rotate token** to renew its Apple password token. Rotation reuses the original sign-in credential retained inside the server-sealed keyring and encrypted browser vault. Enter the current Apple password if the saved credential is missing or no longer works, then provide a two-factor code if Apple requests one. Existing session seals and older vault backups remain readable; an older account record without a saved credential needs a password before it can renew.
+
+When a saved credential is available, SignTools attempts renewal before acquiring a free app license. An authenticated read or download that reports an expired password token gets at most one renewal and retry. Apple can still require verification or reject a request; the interface retains the error and offers explicit token rotation or sign-in.
+
 Select an account before browsing. Each account keeps its own Apple storefront, which is used for purchases and downloads. The separate search-country selector can browse another regional catalog; it does not change the account's billing country or grant access to that country's purchases. Country labels come from Apple's storefront catalog when a mapping is available; model selectors and uploaded filenames do not establish an account country.
 
 Available operations include:
@@ -39,6 +43,8 @@ Purchased-app rows automatically load catalog names, bundle identifiers, current
 The versions dialog loads external version identifiers, then automatically fills human-readable versions, names, and release dates in bounded batches. Rows remain searchable and selectable as details arrive. A failed metadata lookup stays attached to its row, and its external build identifier remains available for a specific-version download. Closing the dialog cancels pending requests.
 
 Downloads and decryption run as background tasks with progress, expandable logs, cancellation, and a resulting library artifact. Apple controls which versions are still available and whether an account can download them. Authentication, region, ownership, expired sessions, unavailable versions, and upstream errors remain visible instead of being replaced by an apparent successful result.
+
+Apple can change a token, cookie, or storefront before an operation fails. Updated sealed account state, when available, is therefore returned on HTTP failures and retained from failed or cancelled background tasks as well as successful operations. Requests for the same browser owner and account are coordinated using the latest encrypted seal in bounded, evictable process memory. Browser Web Locks, where available, coordinate tabs; revision and compare-before-write checks guard vault updates against late responses and removed or replaced accounts. This cache is not a persistent server account database.
 
 On supported hosts, the first App Store operation may download the pinned upstream Apple framework assets and a checksum-verified Unicorn runtime. This is separate from account storage. The runtime needs outbound HTTPS and a writable user cache. Container images set `XDG_CACHE_HOME=/data/cache`, so mounting `/data` also preserves these public caches. Configure `XDG_CACHE_HOME` explicitly if using a different volume or a read-only container filesystem.
 
@@ -75,11 +81,11 @@ Native enrollment capture and macOS application conversion are separate upstream
 The vault uses two independent encryption layers:
 
 1. The server seals account sessions and model blobs with AES-256-GCM. Its AES key is derived with SHA-256 from `extra_conf.enc_key`. If missing, SignTools generates a random 128-character value and persists it in the private configuration file with owner-only permissions. API responses never include this server key.
-2. The browser wraps sealed values with AES-256-GCM using its own random 256-bit key stored in `localStorage`. Saved account details, model entries, and their sealed contents are encrypted records. Passwords and plaintext model bytes are not written to local storage.
+2. The browser wraps sealed values with AES-256-GCM using its own random 256-bit key stored in `localStorage`. Saved account details, model entries, and their sealed contents, including retained renewal credentials, are encrypted records. Plaintext passwords and model bytes are not written to local storage.
 
 The browser key is stored on the same device as its encrypted records, so this layer protects stored representations and backup handling; it is not a separate password lock against code running in that browser origin. Use HTTPS or localhost for the required Web Crypto APIs.
 
-In the vault's backup controls, choose **Export** and a passphrase of at least ten characters. The downloaded `.json.zip` contains an encrypted JSON envelope, not plaintext accounts or an exposed browser key. PBKDF2-SHA256 with 600,000 iterations, a random salt, and AES-256-GCM protect the backup payload. The protected payload includes the browser key, encrypted accounts/models, and all `signtools.*` preferences, including repository lists and selected builders/profiles.
+In the vault's backup controls, choose **Export** and a passphrase of at least ten characters. The downloaded `.json.zip` contains an encrypted JSON envelope, not plaintext accounts or an exposed browser key. PBKDF2-SHA256 with 600,000 iterations, a random salt, and AES-256-GCM protect the backup payload. The protected payload includes the browser key, encrypted accounts/models, and all `signtools.*` preferences, including repository lists, selected builders/profiles, and app-group sorting.
 
 To restore, import that backup and enter its passphrase. The interface authenticates the payload and saved records before changing current browser data. A wrong passphrase, damaged file, or invalid record keeps the current browser state. A successful restore replaces the current SignTools browser settings with the saved settings.
 
@@ -112,5 +118,9 @@ go build -trimpath -buildvcs=false -o SignTools .
 After switching branches or release tags, run `git submodule update --init --recursive` again. Downloading a GitHub source ZIP alone does not populate submodules. Binary releases and container images include the compiled integrations.
 
 Maintainers can intentionally update a submodule to the latest upstream `main`, inspect the changed revision, update integration tests and displayed revisions, then commit the new gitlink. Release CI, container builds, and release repairs check out submodules recursively at the recorded revisions. No account credentials or live Apple purchases are needed by the normal automated test suite.
+
+The `3.1.0-4` ipatool pin includes scoped Apple-bag storefront discovery, storefront recovery for the same Apple account identifier, and expired or updated App Store terms handling during purchases. Native authentication follows the current Apple bag's validated route and SAP signatures. SignTools preserves the existing pod and storefront when a successful same-account renewal omits them, and rejects a different Apple account identity. The Go module metadata and embedded revision identify the same pinned source.
+
+Protocol and state-persistence behavior was reviewed against [Asspp at `eb150a1`](https://github.com/xuniv/Asspp/tree/eb150a117b80f2384edc718d72b1459f1ece301c), including fixes [`58bd7a1`](https://github.com/xuniv/Asspp/commit/58bd7a1) and [`c8c49ce`](https://github.com/xuniv/Asspp/commit/c8c49ce), and [AssppWeb at `081f107`](https://github.com/xuniv/AssppWeb/tree/081f107df9669f0efa47581b46a98c062ae1b892), including renewal before acquisition in [`a05bc3a`](https://github.com/xuniv/AssppWeb/commit/a05bc3a) and persistence of canonical account state on errors. These are source and automated-test checks; they do not establish live Apple authentication, purchase, or download availability.
 
 Upstream notices are embedded in the binary and available at `/licenses/upstream.txt`; container copies also live under `/usr/share/licenses/SignTools`. Both integrations retain their upstream notices in their submodules. SignTools itself remains AGPL-3.0.

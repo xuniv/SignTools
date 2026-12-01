@@ -12,8 +12,8 @@ import (
 	"SignTools/src/library"
 )
 
-const Revision = "b352566155a667d8aaeabaa7ecec4966080f92ab"
-const Version = "upstream-main-b352566"
+const Revision = "3b02b4c55576562f2a55284cda9db9a4411d3067"
+const Version = "upstream-main-3b02b4c"
 
 var ErrUnavailable = errors.New("ipatool is unavailable on this server platform")
 var clientPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
@@ -39,6 +39,8 @@ type Account struct {
 	Name       string `json:"name"`
 	Country    string `json:"country"`
 	Storefront string `json:"storefront"`
+	SessionID  string `json:"sessionId,omitempty"`
+	Revision   uint64 `json:"revision,omitempty"`
 }
 
 type App struct {
@@ -78,6 +80,28 @@ type LoginResponse struct {
 	Requires2FA bool    `json:"requires2FA,omitempty"`
 }
 
+// RotateRequest renews an existing account with Apple's normal sign-in flow.
+// Password is an optional replacement for the credential inside the sealed
+// keychain; it is never stored outside that client-bound encrypted session.
+type RotateRequest struct {
+	ClientID string `json:"clientId"`
+	Session  string `json:"session"`
+	Password string `json:"password,omitempty"`
+	AuthCode string `json:"authCode,omitempty"`
+}
+
+type RotateAPI interface {
+	Rotate(context.Context, RotateRequest) (LoginResponse, error)
+}
+
+func Rotate(ctx context.Context, input RotateRequest) (LoginResponse, error) {
+	api, ok := Default.(RotateAPI)
+	if !ok {
+		return LoginResponse{}, ErrUnavailable
+	}
+	return api.Rotate(ctx, input)
+}
+
 type Request struct {
 	ClientID    string   `json:"clientId"`
 	Session     string   `json:"session"`
@@ -97,6 +121,7 @@ type Request struct {
 
 type Response struct {
 	Session         string            `json:"session"`
+	Account         *Account          `json:"account,omitempty"`
 	Results         []App             `json:"results,omitempty"`
 	Count           int               `json:"count"`
 	TotalCount      int               `json:"totalCount,omitempty"`

@@ -53,13 +53,17 @@ func (e fixtureExecutor) Send(request apphttp.Request, data []byte) (*http.Respo
 func (e fixtureExecutor) Do(r *http.Request) (*http.Response, error) { return e.client.Do(r) }
 
 type wireResult struct {
-	Account     appstore.Account
-	Apps        []appstore.App
-	Versions    []string
-	Latest      string
-	Version     string
-	ReleaseDate time.Time
-	Error       string
+	Account        appstore.Account
+	Apps           []appstore.App
+	Versions       []string
+	Latest         string
+	Version        string
+	ReleaseDate    time.Time
+	Error          string
+	ErrorCode      string
+	SkipChallenge  bool
+	PostLoginError string
+	SaveAccount    bool
 }
 type fixtureStore struct {
 	appstore.AppStore
@@ -82,6 +86,9 @@ func (f *fixtureStore) call(path string, input any) (wireResult, error) {
 	if result.Data.Error != "" {
 		return result.Data, errors.New(result.Data.Error)
 	}
+	if result.Data.ErrorCode == "expired" {
+		return result.Data, appstore.ErrPasswordTokenExpired
+	}
 	return result.Data, nil
 }
 func (f *fixtureStore) Login(input appstore.LoginInput) (appstore.LoginOutput, error) {
@@ -89,12 +96,15 @@ func (f *fixtureStore) Login(input appstore.LoginInput) (appstore.LoginOutput, e
 	if err != nil {
 		return appstore.LoginOutput{}, err
 	}
-	if input.AuthCode == "" {
+	if input.AuthCode == "" && !output.SkipChallenge {
 		_ = f.args.Keychain.Set("anisette-v4", []byte("synthetic-provisioning-secret"))
 		return appstore.LoginOutput{}, appstore.ErrAuthCodeRequired
 	}
 	data, _ := json.Marshal(output.Account)
 	_ = f.args.Keychain.Set("account", data)
+	if output.PostLoginError != "" {
+		return appstore.LoginOutput{Account: output.Account}, errors.New(output.PostLoginError)
+	}
 	return appstore.LoginOutput{Account: output.Account}, nil
 }
 func (f *fixtureStore) AccountInfo() (appstore.AccountInfoOutput, error) {
@@ -122,7 +132,11 @@ func (f *fixtureStore) Lookup(input appstore.LookupInput) (appstore.LookupOutput
 	return appstore.LookupOutput{App: out.Apps[0]}, err
 }
 func (f *fixtureStore) Purchase(input appstore.PurchaseInput) error {
-	_, err := f.call("/purchase", input)
+	output, err := f.call("/purchase", input)
+	if output.SaveAccount {
+		data, _ := json.Marshal(output.Account)
+		_ = f.args.Keychain.Set("account", data)
+	}
 	return err
 }
 func (f *fixtureStore) ListVersions(input appstore.ListVersionsInput) (appstore.ListVersionsOutput, error) {
