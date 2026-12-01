@@ -80,7 +80,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/jba/slog v0.0.0-20230403194657-e1c00ce43c8a // indirect
-	github.com/majd/ipatool/v2 v2.0.0
+	github.com/majd/ipatool/v2 v2.8.2-0.20261117234302-3b02b4c55576
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect

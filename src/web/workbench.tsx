@@ -55,6 +55,7 @@ import { Badge } from "./components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./components/ui/dialog";
 import { postJSON, request } from "./lib/api";
 import { readLocal, writeLocal, type Artifact, type UploadSource } from "./lib/data";
+import { accountRequest, applyTaskSession, startAccountTask } from "./lib/store-session";
 import {
   clientId,
   createBackup,
@@ -63,11 +64,13 @@ import {
   removeAccount,
   removeModel,
   restoreBackup,
-  saveAccount,
+  saveAuthenticatedAccount,
   saveModel,
   toBase64,
   type VaultAccount,
   type VaultModel,
+  type AccountSessionUpdate,
+  type SessionAccount,
 } from "./lib/vault";
 
 type Info = { available: boolean; version?: string; revision?: string; platformSupported?: boolean };
@@ -85,11 +88,10 @@ type Task = {
     report?: unknown;
     session?: string;
     modelId?: string;
-    account?: { email: string; country: string };
+    account?: SessionAccount;
   };
 };
-type StoreResponse = {
-  session?: string;
+type StoreResponse = AccountSessionUpdate & {
   results?: StoreApp[];
   apps?: StoreApp[];
   count?: number;
@@ -101,7 +103,7 @@ type StoreResponse = {
 };
 type LoginResponse = {
   session: string;
-  account: { id: string; email: string; name: string; country: string; storefront: string };
+  account: { id: string; email: string; name: string; country: string; storefront: string } & SessionAccount;
   requires2FA?: boolean;
 };
 type Notice = { kind: "error" | "success"; text: string } | null;
@@ -219,6 +221,10 @@ export function Workbench({
   const [password, setPassword] = useState("");
   const [authCode, setAuthCode] = useState("");
   const [challenge, setChallenge] = useState<string | null>(null);
+  const [rotateAccount, setRotateAccount] = useState<VaultAccount | null>(null);
+  const [rotatePassword, setRotatePassword] = useState("");
+  const [rotateCode, setRotateCode] = useState("");
+  const [rotateChallenge, setRotateChallenge] = useState(false);
   const [term, setTerm] = useState("");
   const [results, setResults] = useState<StoreApp[]>([]);
   const [mode, setMode] = useState<"search" | "purchases">("search");
@@ -236,16 +242,32 @@ export function Workbench({
   const [backupFile, setBackupFile] = useState<File | null>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const modelInput = useRef<HTMLInputElement>(null);
-  const accountsRef = useRef(accounts);
-  accountsRef.current = accounts;
+  const vaultRefresh = useRef(0);
   const active = accounts.find((account) => account.id === activeId) || accounts[0];
+  const activeRef = useRef<VaultAccount | undefined>(active);
+  activeRef.current = active;
 
   const fail = useCallback(
     (error: unknown) => setNotice({ kind: "error", text: error instanceof Error ? error.message : String(error) }),
     [],
   );
   const refreshVault = useCallback(async () => {
+    const generation = ++vaultRefresh.current;
     const [savedAccounts, savedModels] = await Promise.all([loadAccounts(), loadModels()]);
+    if (generation !== vaultRefresh.current) return;
+    if (activeRef.current && !savedAccounts.some((account) => account.id === activeRef.current?.id)) {
+      const next = savedAccounts[0];
+      activeRef.current = next;
+      setActiveId(next?.id || "");
+      writeLocal("signtools.store.account", next?.id || "");
+      if (next?.country) {
+        setCountry(next.country);
+        writeLocal("signtools.store.country", next.country);
+      }
+      setResults([]);
+      setPurchaseApp(null);
+      setVersionApp(null);
+    }
     setAccounts(savedAccounts);
     setModels(savedModels);
   }, []);
@@ -281,29 +303,37 @@ export function Workbench({
   }, [fail, refreshVault, refreshLibrary]);
 
   useEffect(() => {
+    const changed = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage || (event.key && !event.key.startsWith("signtools.vault."))) return;
+      try {
+        setOwner(clientId());
+      } catch (reason) {
+        fail(reason);
+      }
+      void refreshVault().catch(fail);
+    };
+    window.addEventListener("storage", changed);
+    return () => window.removeEventListener("storage", changed);
+  }, [fail, refreshVault]);
+
+  useEffect(() => {
     if (!owner) return;
     let alive = true;
+    let polling = false;
     const poll = async () => {
+      if (polling) return;
+      polling = true;
       try {
         const data = await request<{ tasks: Task[] }>("/api/tasks?clientId=" + encodeURIComponent(owner));
         if (!alive) return;
         setTasks(data.tasks || []);
         const applied = readLocal<string[]>("signtools.tasks.applied", []);
-        const taskAccounts = readLocal<Record<string, string>>("signtools.tasks.accounts", {});
         let changed = false;
         for (const task of data.tasks || []) {
-          if (task.state !== "succeeded" || applied.includes(task.id)) continue;
-          const account =
-            accountsRef.current.find((item) => item.id === taskAccounts[task.id]) ||
-            accountsRef.current.find(
-              (item) => item.email === task.result?.account?.email && item.country === task.result?.account?.country,
-            );
-          if (account && task.result?.session) {
-            await saveAccount({ ...account, session: task.result.session });
-            changed = true;
-          }
+          if (!["succeeded", "failed", "cancelled"].includes(task.state) || applied.includes(task.id)) continue;
+          changed = (await applyTaskSession(task, owner)) || changed;
           applied.push(task.id);
-          if (task.result?.artifact) changed = true;
+          if (task.state === "succeeded" && task.result?.artifact) changed = true;
         }
         writeLocal("signtools.tasks.applied", applied.slice(-250));
         if (changed) {
@@ -312,6 +342,8 @@ export function Workbench({
         }
       } catch (error) {
         if (alive) fail(error);
+      } finally {
+        polling = false;
       }
     };
     void poll();
@@ -327,12 +359,11 @@ export function Workbench({
     fields: Record<string, unknown> = {},
   ): Promise<T> {
     if (!active) throw new Error("Add an Apple account to continue.");
-    const data = await postJSON<T>("/api/store/" + operation, { clientId: owner, session: active.session, ...fields });
-    if (data.session) {
-      await saveAccount({ ...active, session: data.session });
+    try {
+      return await accountRequest<T>("/api/store/" + operation, active, owner, fields);
+    } finally {
       await refreshVault();
     }
-    return data;
   }
 
   async function logIn(event: FormEvent) {
@@ -354,17 +385,7 @@ export function Workbench({
         setAuthCode("");
         return;
       }
-      const previous = accounts.find(
-        (account) =>
-          account.email.toLowerCase() === response.account.email.toLowerCase() &&
-          account.country === response.account.country,
-      );
-      const saved: VaultAccount = {
-        ...response.account,
-        id: previous?.id || crypto.randomUUID(),
-        session: response.session,
-      };
-      await saveAccount(saved);
+      const saved = await saveAuthenticatedAccount(response, owner);
       await refreshVault();
       setActiveId(saved.id);
       writeLocal("signtools.store.account", saved.id);
@@ -382,12 +403,42 @@ export function Workbench({
     }
   }
 
+  async function rotateToken(event: FormEvent) {
+    event.preventDefault();
+    if (!rotateAccount) return;
+    const account = rotateAccount;
+    setBusy("rotate");
+    setNotice(null);
+    try {
+      const response = await accountRequest<LoginResponse>("/api/store/rotate", account, owner, {
+        password: rotatePassword || undefined,
+        authCode: rotateCode || undefined,
+      });
+      setRotatePassword("");
+      setRotateCode("");
+      if (response.requires2FA) {
+        setRotateChallenge(true);
+        return;
+      }
+      setRotateAccount(null);
+      setRotateChallenge(false);
+      setNotice({ kind: "success", text: `Password token rotated for ${account.email}.` });
+    } catch (reason) {
+      fail(reason);
+    } finally {
+      await refreshVault().catch(fail);
+      setBusy("");
+    }
+  }
+
   async function browse(nextMode: "search" | "purchases", pageNumber = 1) {
     setBusy("browse");
     setNotice(null);
     setMode(nextMode);
+    const accountId = active?.id;
     try {
       const data = await storeCall(nextMode, { term, country: country || undefined, limit: 25, page: pageNumber });
+      if (activeRef.current?.id !== accountId) return;
       setResults(data.results || data.apps || []);
       setResultPage(pageNumber);
       setTotalResults(data.totalCount ?? data.count ?? (data.results || data.apps || []).length);
@@ -403,18 +454,19 @@ export function Workbench({
     setNotice(null);
     try {
       if (!active) throw new Error("Add an Apple account to download apps.");
-      const task = await postJSON<Task>("/api/store/download", {
-        clientId: owner,
-        session: active.session,
-        appId: app.id,
-        bundleId: app.bundleId,
-        versionId: selectedVersion || undefined,
-        displayName: version?.name || storeTitle(app),
-        version: selectedVersion ? version?.version : app.version,
-      });
-      const mapping = readLocal<Record<string, string>>("signtools.tasks.accounts", {});
-      mapping[task.id] = active.id;
-      writeLocal("signtools.tasks.accounts", mapping);
+      const task = await startAccountTask<Task>(
+        "/api/store/download",
+        [active],
+        owner,
+        () => ({
+          appId: app.id,
+          bundleId: app.bundleId,
+          versionId: selectedVersion || undefined,
+          displayName: version?.name || storeTitle(app),
+          version: selectedVersion ? version?.version : app.version,
+        }),
+        { onSettled: refreshVault, onError: fail },
+      );
       setTasks((all) => [task, ...all.filter((item) => item.id !== task.id)]);
       setVersionApp(null);
       setNotice({ kind: "success", text: "Download started. Its encryption state and IPA will appear below." });
@@ -488,17 +540,23 @@ export function Workbench({
     try {
       const selected = decryptionModels(models, modelId);
       if (!selected.length) throw new Error("Upload a matching decryption model first.");
-      const task = await postJSON<Task>("/api/decrypt", {
-        clientId: owner,
-        artifactId: artifact.id,
-        models: selected,
-        modelId: modelId === "auto" ? undefined : modelId,
-        stripAccountData: stripAccount,
-        repairSessions: accounts
-          .map((account) => account.session)
-          .filter(Boolean)
-          .slice(0, 32),
-      });
+      const repairAccounts = await loadAccounts();
+      const task = await startAccountTask<Task>(
+        "/api/decrypt",
+        [],
+        owner,
+        () => ({
+          artifactId: artifact.id,
+          models: selected,
+          modelId: modelId === "auto" ? undefined : modelId,
+          stripAccountData: stripAccount,
+          repairSessions: repairAccounts
+            .map((account) => account.session)
+            .filter(Boolean)
+            .slice(0, 32),
+        }),
+        { references: repairAccounts, onSettled: refreshVault, onError: fail },
+      );
       setTasks((all) => [task, ...all.filter((item) => item.id !== task.id)]);
       setNotice({ kind: "success", text: "Decryption started. Open the task log to follow its progress." });
     } catch (error) {
@@ -603,19 +661,38 @@ export function Workbench({
             title="Apple accounts"
             detail="Account sessions stay encrypted in this browser. Each account keeps its own App Store country."
             action={
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setChallenge(null);
-                  setPassword("");
-                  setAuthCode("");
-                  setLoginOpen(true);
-                }}
-              >
-                <Plus />
-                Add account
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                {active && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!!busy}
+                    onClick={() => {
+                      setRotateAccount(active);
+                      setRotatePassword("");
+                      setRotateCode("");
+                      setRotateChallenge(false);
+                      setNotice(null);
+                    }}
+                  >
+                    <RefreshCw data-icon="inline-start" />
+                    Rotate token
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setChallenge(null);
+                    setPassword("");
+                    setAuthCode("");
+                    setLoginOpen(true);
+                  }}
+                >
+                  <Plus />
+                  Add account
+                </Button>
+              </div>
             }
           >
             {!accounts.length ? (
@@ -636,11 +713,15 @@ export function Workbench({
                       setActiveId(id);
                       writeLocal("signtools.store.account", id);
                       const account = accounts.find((item) => item.id === id);
+                      activeRef.current = account;
                       if (account?.country) {
                         setCountry(account.country);
                         writeLocal("signtools.store.country", account.country);
                       }
                       setResults([]);
+                      setPurchaseApp(null);
+                      setVersionApp(null);
+                      setNotice(null);
                     }}
                   >
                     {accounts.map((account) => (
@@ -676,8 +757,15 @@ export function Workbench({
                   aria-label="Remove selected Apple account from this browser"
                   onClick={async () => {
                     if (active && (await confirmAction(`Remove ${active.email} from this browser?`))) {
-                      removeAccount(active.id);
-                      void refreshVault().catch(fail);
+                      try {
+                        await removeAccount(active.id);
+                        await refreshVault();
+                        setResults([]);
+                        setPurchaseApp(null);
+                        setVersionApp(null);
+                      } catch (reason) {
+                        fail(reason);
+                      }
                     }
                   }}
                 >
@@ -879,9 +967,13 @@ export function Workbench({
                       aria-label={"Remove model " + modelTitle(model)}
                       onClick={async () => {
                         if (!(await confirmAction(`Remove ${modelTitle(model)} from this browser?`))) return;
-                        removeModel(model.id);
-                        if (modelId === model.id) setModelId("auto");
-                        void refreshVault().catch(fail);
+                        try {
+                          await removeModel(model.id);
+                          if (modelId === model.id) setModelId("auto");
+                          await refreshVault();
+                        } catch (reason) {
+                          fail(reason);
+                        }
                       }}
                     >
                       <Trash2 size={15} />
@@ -1207,6 +1299,66 @@ export function Workbench({
         </DialogContent>
       </Dialog>
       <Dialog
+        open={!!rotateAccount}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRotateAccount(null);
+            setRotatePassword("");
+            setRotateCode("");
+            setRotateChallenge(false);
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader className="text-left">
+            <DialogTitle>{rotateChallenge ? "Verify token rotation" : "Rotate password token"}</DialogTitle>
+            <DialogDescription>
+              {rotateChallenge
+                ? "Enter the verification code from your trusted Apple device."
+                : "Refresh this account's App Store token using its saved password, or enter your current Apple password."}
+            </DialogDescription>
+          </DialogHeader>
+          <p className="break-all text-xs text-muted-foreground">
+            {rotateAccount?.email} · {rotateAccount?.country}
+          </p>
+          <DialogError notice={notice} />
+          <form onSubmit={(event) => void rotateToken(event)}>
+            <FieldGroup className="gap-4">
+              {rotateChallenge ? (
+                <Field label="Verification code">
+                  <Input
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    required
+                    value={rotateCode}
+                    onChange={(event) => setRotateCode(event.target.value.replace(/\s/g, ""))}
+                    autoFocus
+                  />
+                </Field>
+              ) : (
+                <Field label="Apple password (optional)">
+                  <Input
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Use the saved encrypted password"
+                    value={rotatePassword}
+                    onChange={(event) => setRotatePassword(event.target.value)}
+                  />
+                </Field>
+              )}
+              <Button className="w-full" disabled={!!busy || !owner}>
+                {busy === "rotate" ? (
+                  <Loader2 className="animate-spin" data-icon="inline-start" />
+                ) : (
+                  <RefreshCw data-icon="inline-start" />
+                )}
+                {rotateChallenge ? "Verify and rotate" : "Rotate token"}
+              </Button>
+            </FieldGroup>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <Dialog
         open={!!purchaseApp}
         onOpenChange={(open) => {
           if (!open) setPurchaseApp(null);
@@ -1241,10 +1393,7 @@ export function Workbench({
         account={active}
         owner={owner}
         onClose={() => setVersionApp(null)}
-        onSession={async (session, account) => {
-          await saveAccount({ ...account, session });
-          await refreshVault();
-        }}
+        onSession={refreshVault}
         onDownload={download}
         busy={!!busy}
       />

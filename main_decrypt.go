@@ -180,7 +180,13 @@ func decryptArtifact(c echo.Context) error {
 	}
 	owner, modelID, strip := body.ClientID, body.ModelID, body.StripAccountData
 	repairSessions := body.RepairSessions
-	task := tasks.Default.Start(owner, "decrypt", "Decrypt library IPA", func(ctx context.Context, reporter *tasks.Reporter) (any, error) {
+	task := tasks.Default.Start(owner, "decrypt", "Decrypt library IPA", func(ctx context.Context, reporter *tasks.Reporter) (value any, runErr error) {
+		var repaired *store.DownloadResult
+		defer func() {
+			if repaired != nil && repaired.Session != "" {
+				value = tasks.WithRecovery(value, map[string]any{"session": repaired.Session, "account": repaired.Account})
+			}
+		}()
 		defer func() {
 			for index := range modelRequests {
 				modelRequests[index].Data, modelRequests[index].Sealed = "", ""
@@ -210,14 +216,13 @@ func decryptArtifact(c echo.Context) error {
 			})
 		}
 		result, err := run(source)
-		var repaired *store.DownloadResult
 		if err != nil && decrypt.NeedsLicenseRepair(err) && artifact.Source == "ipatool" && len(repairSessions) > 0 && ctx.Err() == nil {
 			reporter.Log("Missing personalized licenses: restoring the exact acquired version with its matching account")
 			repair, repairErr := repairDecryptSource(ctx, store.RepairRequest{ClientID: owner, Sessions: repairSessions, ArtifactID: artifact.ID}, store.Progress{Log: reporter.Log, Update: func(value float64) { reporter.Progress(value * 100) }})
+			repaired = &repair
 			if repairErr != nil {
 				return nil, storeTaskRepairError(repairErr)
 			}
-			repaired = &repair
 			artifact = repair.Artifact
 			source, pathErr := library.Path(artifact.ID)
 			if pathErr != nil {

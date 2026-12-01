@@ -193,11 +193,12 @@ func (s *Service) Repair(ctx context.Context, input RepairRequest, progress Prog
 	}
 	var session string
 	for _, sealed := range input.Sessions {
-		invocation, err := s.open(input.ClientID, sealed, false)
+		invocation, err := s.open(ctx, input.ClientID, sealed, false)
 		if err != nil {
 			continue
 		}
 		account, err := invocation.account()
+		invocation.close()
 		if err == nil && strings.EqualFold(strings.TrimSpace(account.Email), original.appleID) {
 			session = sealed
 			break
@@ -209,7 +210,7 @@ func (s *Service) Repair(ctx context.Context, input RepairRequest, progress Prog
 	progress.log("Recovering the licenses for the original App Store version")
 	result, err := s.Download(ctx, Request{ClientID: input.ClientID, Session: session, AppID: original.appID, BundleID: original.artifact.BundleID, VersionID: original.versionID, DisplayName: original.artifact.DisplayName, Version: original.artifact.Version, OriginalID: input.ArtifactID}, progress)
 	if err != nil {
-		return DownloadResult{}, err
+		return result, err
 	}
 	accepted := false
 	defer func() {
@@ -218,21 +219,21 @@ func (s *Service) Repair(ctx context.Context, input RepairRequest, progress Prog
 		}
 	}()
 	if err = ctx.Err(); err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{Session: result.Session, Account: result.Account}, err
 	}
 	repaired, err := packageFingerprint(ctx, result.Artifact.ID, false)
 	if err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{Session: result.Session, Account: result.Account}, err
 	}
 	if !sameRepairPayload(original, repaired) {
-		return DownloadResult{}, errors.New("Apple's exact-version download differs from the original IPA's bundle, version, executable or FairPlay payload; automatic repair was refused and the original IPA was preserved")
+		return DownloadResult{Session: result.Session, Account: result.Account}, errors.New("Apple's exact-version download differs from the original IPA's bundle, version, executable or FairPlay payload; automatic repair was refused and the original IPA was preserved")
 	}
 	if err = ctx.Err(); err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{Session: result.Session, Account: result.Account}, err
 	}
 	progress.log("Original version and executable payload verified; the repaired IPA is ready")
 	if err = ctx.Err(); err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{Session: result.Session, Account: result.Account}, err
 	}
 	accepted = true
 	return result, nil

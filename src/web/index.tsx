@@ -82,6 +82,9 @@ import {
 import { cn } from "./lib/utils";
 import {
   groupApps,
+  appSortOptions,
+  readAppSortOrder,
+  writeAppSortOrder,
   preferredId,
   readLocal,
   relativeTime,
@@ -89,6 +92,7 @@ import {
   compareVersions,
   type AppItem,
   type AppGroup,
+  type AppSortOrder,
   type Builder,
   type Profile,
   type State,
@@ -230,7 +234,8 @@ function App() {
     [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null),
     [theme, setTheme] = useState(window.theme?.current() ?? "light");
   const [prefBuilder, setPrefBuilder] = useState(() => readLocal<string | null>("signtools.builder", null)),
-    [prefProfile, setPrefProfile] = useState(() => readLocal<string | null>("signtools.profile", null));
+    [prefProfile, setPrefProfile] = useState(() => readLocal<string | null>("signtools.profile", null)),
+    [appSort, setAppSort] = useState<AppSortOrder>(readAppSortOrder);
   const [localRepos, setLocalRepos] = useState<Repository[]>(() => {
       const saved = readLocal<Repository[]>("signtools.sources", []);
       return Array.isArray(saved)
@@ -393,8 +398,14 @@ function App() {
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
-  const groups = groupApps(matching),
-    totalGroups = groupApps(signingApps).length;
+  const allGroups = groupApps(signingApps, appSort),
+    matchingGroups = new Map(groupApps(matching).map((group) => [group.id, group])),
+    // Keep each group's full signing history when search or status hides some builds.
+    groups = allGroups.flatMap((group) => {
+      const match = matchingGroups.get(group.id);
+      return match ? [match] : [];
+    }),
+    totalGroups = allGroups.length;
   async function togglePush() {
     setPushBusy(true);
     try {
@@ -615,15 +626,39 @@ function App() {
                     </ToggleGroupItem>
                   ))}
                 </ToggleGroup>
-                <div className="relative w-full sm:w-64">
-                  <Search size={14} className="absolute left-3 top-3 text-muted-foreground" />
-                  <Input
-                    aria-label="Search apps, versions, profiles"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    placeholder="Search your library..."
-                    className="h-9 bg-card pl-9 text-xs"
-                  />
+                <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+                  <label
+                    htmlFor="app-group-sort"
+                    className="flex w-full items-center gap-2 text-xs text-muted-foreground sm:w-auto"
+                  >
+                    <span className="shrink-0">Sort by</span>
+                    <Select
+                      id="app-group-sort"
+                      value={appSort}
+                      onChange={(event) => {
+                        const order = event.target.value as AppSortOrder;
+                        setAppSort(order);
+                        writeAppSortOrder(order);
+                      }}
+                      className="select h-9 w-full bg-card text-xs sm:w-48"
+                    >
+                      {appSortOptions.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </label>
+                  <div className="relative w-full sm:w-64">
+                    <Search size={14} className="absolute left-3 top-3 text-muted-foreground" />
+                    <Input
+                      aria-label="Search apps, versions, profiles"
+                      value={search}
+                      onChange={(event) => setSearch(event.target.value)}
+                      placeholder="Search your library..."
+                      className="h-9 bg-card pl-9 text-xs"
+                    />
+                  </div>
                 </div>
               </div>
               {loading ? (

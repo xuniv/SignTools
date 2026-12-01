@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"os"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 )
@@ -111,5 +113,63 @@ func TestInstallOnlyPreservesBytesAndSurvivesReloadWithoutSigning(t *testing.T) 
 	}
 	if value, err := restored.GetString(AppSignedBundleId); err != nil || value != "com.example.encrypted" {
 		t.Fatal("signed metadata lost after restart")
+	}
+	if completed, err := LastSignedTime(restored); err != nil || !completed.IsZero() {
+		t.Fatal("install-only import was counted as a signing completion")
+	}
+}
+
+func TestSigningHistoryUsesCompletedIPAAndSurvivesReSign(t *testing.T) {
+	old := appsPath
+	appsPath = t.TempDir()
+	defer func() { appsPath = old }()
+	a := newApp("signing-history")
+	if err := a.MkDir(AppRoot); err != nil {
+		t.Fatal(err)
+	}
+	if completed, err := LastSignedTime(a); err != nil || !completed.IsZero() {
+		t.Fatal("unsigned app has a signing date")
+	}
+	ipa := storageMetadataIPA(t, "com.example.app", "App", "1", "1", 0)
+	completed := time.Date(2026, 11, 20, 10, 1, 2, 123456789, time.UTC)
+	if err := a.SetFile(AppSignedFile, bytes.NewReader(ipa)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(a.resolvePath(AppSignedFile), completed, completed); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LastSignedTime(a); err != nil || !got.Equal(completed) {
+		t.Fatal("legacy IPA timestamp was not used")
+	}
+	if _, err := a.GetString(AppSignedAt); !os.IsNotExist(err) {
+		t.Fatal("reading legacy signing history changed storage")
+	}
+	if err := PreserveLastSignedTime(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RemoveFile(AppSignedFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SetString(AppName, "renamed-while-queued.ipa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ResetModTime(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LastSignedTime(a); err != nil || !got.Equal(completed) {
+		t.Fatal("queued signing or rename changed the last completion date")
+	}
+	if err := a.SetFile(AppSignedFile, bytes.NewReader(ipa)); err != nil {
+		t.Fatal(err)
+	}
+	next := completed.Add(time.Hour)
+	if err := os.Chtimes(a.resolvePath(AppSignedFile), next, next); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CaptureSignedInfo(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LastSignedTime(a); err != nil || !got.Equal(next) {
+		t.Fatal("completed re-sign did not advance signing history")
 	}
 }

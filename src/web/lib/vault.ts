@@ -10,12 +10,27 @@ export interface StorageLike {
 
 export type VaultAccount = {
   id: string;
+  accountId?: string;
   email: string;
   name: string;
   country: string;
   storefront: string;
   session: string;
+  sessionId?: string;
+  revision?: number;
 };
+
+export type SessionAccount = {
+  id?: string;
+  email?: string;
+  name?: string;
+  country?: string;
+  storefront?: string;
+  sessionId?: string;
+  revision?: number;
+};
+
+export type AccountSessionUpdate = { session?: string; account?: SessionAccount };
 
 export type VaultModel = {
   id: string;
@@ -35,6 +50,37 @@ const KEY = PREFIX + "vault.key";
 const CLIENT = PREFIX + "vault.client-id";
 const ITERATIONS = 600_000;
 const LIMIT = 64 * 1024 * 1024;
+const queues = new WeakMap<StorageLike, Map<string, Promise<void>>>();
+
+// Web Locks coordinate both operation ordering and vault commits across tabs.
+// The in-process queue also supports browsers without Web Locks and test stores.
+export async function withVaultLock<T>(
+  name: string,
+  work: () => Promise<T>,
+  store: StorageLike = currentStorage(),
+  signal?: AbortSignal,
+): Promise<T> {
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request("signtools:" + name, { signal }, work);
+  }
+  let pending = queues.get(store);
+  if (!pending) queues.set(store, (pending = new Map()));
+  const previous = pending.get(name) || Promise.resolve();
+  const job = previous.then(() => {
+    signal?.throwIfAborted();
+    return work();
+  });
+  const settled = job.then(
+    () => {},
+    () => {},
+  );
+  pending.set(name, settled);
+  try {
+    return await job;
+  } finally {
+    if (pending.get(name) === settled) pending.delete(name);
+  }
+}
 
 function currentStorage(): StorageLike {
   if (typeof localStorage === "undefined") throw new Error("Browser storage is unavailable.");
@@ -125,11 +171,19 @@ async function save<T extends { id: string }>(
   value: T,
   store: StorageLike,
 ): Promise<void> {
-  const box = await encrypt(value, kind, store);
-  // Crypto yields to other requests. Read the latest collection only after it
-  // completes, then perform the localStorage update without an intervening await.
-  const all = records(kind, store).filter((record) => record.id !== value.id);
-  all.push({ id: value.id, box });
+  return withVaultLock(
+    "vault",
+    async () => {
+      const box = await encrypt(value, kind, store);
+      writeRecord(kind, value.id, box, store);
+    },
+    store,
+  );
+}
+
+function writeRecord(kind: "accounts" | "models", id: string, box: Box, store: StorageLike): void {
+  const all = records(kind, store).filter((record) => record.id !== id);
+  all.push({ id, box });
   try {
     store.setItem(PREFIX + "vault." + kind, JSON.stringify(all));
   } catch {
@@ -137,8 +191,17 @@ async function save<T extends { id: string }>(
   }
 }
 
-function remove(kind: "accounts" | "models", id: string, store: StorageLike): void {
-  store.setItem(PREFIX + "vault." + kind, JSON.stringify(records(kind, store).filter((record) => record.id !== id)));
+function remove(kind: "accounts" | "models", id: string, store: StorageLike): Promise<void> {
+  return withVaultLock(
+    "vault",
+    async () => {
+      store.setItem(
+        PREFIX + "vault." + kind,
+        JSON.stringify(records(kind, store).filter((record) => record.id !== id)),
+      );
+    },
+    store,
+  );
 }
 
 export const loadAccounts = async (store: StorageLike = currentStorage()): Promise<VaultAccount[]> =>
@@ -150,6 +213,121 @@ export const saveAccount = (value: VaultAccount, store: StorageLike = currentSto
 export const saveModel = (value: VaultModel, store: StorageLike = currentStorage()) => save("models", value, store);
 export const removeAccount = (id: string, store: StorageLike = currentStorage()) => remove("accounts", id, store);
 export const removeModel = (id: string, store: StorageLike = currentStorage()) => remove("models", id, store);
+
+const accountEmail = (value: string) => value.trim().toLowerCase();
+
+export async function saveAuthenticatedAccount(
+  update: {
+    session: string;
+    account: Required<Pick<SessionAccount, "id" | "email" | "name" | "country" | "storefront">> & SessionAccount;
+  },
+  owner: string,
+  store: StorageLike = currentStorage(),
+): Promise<VaultAccount> {
+  return withVaultLock(
+    "vault",
+    async () => {
+      if (clientId(store) !== owner) throw new Error("The browser vault changed. Try signing in again.");
+      const all = await loadAccounts(store);
+      const legacy = all.filter(
+        (account) => !account.accountId && accountEmail(account.email) === accountEmail(update.account.email),
+      );
+      const previous =
+        all.find((account) => account.accountId === update.account.id) ||
+        legacy.find((account) => account.country === update.account.country) ||
+        (legacy.length === 1 ? legacy[0] : undefined);
+      if (
+        previous?.revision !== undefined &&
+        (!previous.accountId || previous.accountId === update.account.id) &&
+        (!Number.isSafeInteger(update.account.revision) || update.account.revision! <= previous.revision)
+      )
+        return previous;
+      const value: VaultAccount = {
+        ...update.account,
+        id: previous?.id || crypto.randomUUID(),
+        accountId: update.account.id,
+        session: update.session,
+      };
+      const box = await encrypt(value, "accounts", store);
+      if (clientId(store) !== owner) throw new Error("The browser vault changed. Try signing in again.");
+      writeRecord("accounts", value.id, box, store);
+      return value;
+    },
+    store,
+  );
+}
+
+export function sameAccount(left: VaultAccount, right: VaultAccount): boolean {
+  return (
+    left.id === right.id &&
+    accountEmail(left.email) === accountEmail(right.email) &&
+    (!left.accountId || !right.accountId || left.accountId === right.accountId)
+  );
+}
+
+// Protocol state may change before an operation fails. Apply its sealed update
+// independently of the operation result, without recreating removed accounts or
+// overwriting a newer revision from another request or browser tab.
+export async function updateAccountSession(
+  source: VaultAccount,
+  update: AccountSessionUpdate,
+  owner: string,
+  store: StorageLike = currentStorage(),
+): Promise<boolean> {
+  if (!update.session || typeof update.session !== "string") return false;
+  const session = update.session;
+  return withVaultLock(
+    "vault",
+    async () => {
+      while (clientId(store) === owner) {
+        const entry = records("accounts", store).find((record) => record.id === source.id);
+        if (!entry) return false;
+        const fingerprint = JSON.stringify(entry);
+        const current = await decrypt<VaultAccount>(entry.box, "accounts", store);
+        if (!sameAccount(source, current)) return false;
+        const account = update.account;
+        if (account?.email && accountEmail(account.email) !== accountEmail(current.email)) return false;
+        if (account?.id && current.accountId && account.id !== current.accountId) return false;
+        if (account?.id && source.accountId && account.id !== source.accountId) return false;
+        const revision = account?.revision;
+        const ordered = !!account?.sessionId && Number.isSafeInteger(revision) && revision! >= 0;
+        if (current.sessionId && !ordered) return false;
+        if (ordered && current.revision !== undefined) {
+          if (revision! <= current.revision) return false;
+          if (
+            current.sessionId !== account!.sessionId &&
+            (!current.accountId || !account?.id) &&
+            current.session !== source.session
+          )
+            return false;
+        } else if (current.session !== source.session) {
+          // Old backups have no lineage metadata. They may be migrated only by a
+          // result whose predecessor is still the saved session.
+          return false;
+        }
+        if (!ordered && current.session !== source.session) return false;
+        const next: VaultAccount = {
+          ...current,
+          session,
+          ...(account?.id ? { accountId: account.id } : {}),
+          ...(account?.email ? { email: account.email } : {}),
+          ...(account?.name ? { name: account.name } : {}),
+          ...(account?.country ? { country: account.country } : {}),
+          ...(account?.storefront ? { storefront: account.storefront } : {}),
+          ...(ordered ? { sessionId: account!.sessionId, revision } : {}),
+        };
+        const box = await encrypt(next, "accounts", store);
+        if (clientId(store) !== owner) return false;
+        const latest = records("accounts", store).find((record) => record.id === source.id);
+        if (JSON.stringify(latest) !== fingerprint) continue;
+        writeRecord("accounts", source.id, box, store);
+        return true;
+      }
+      return false;
+    },
+    store,
+  );
+}
 
 function entries(store: StorageLike): Record<string, string> {
   const all: Record<string, string> = Object.create(null);
@@ -319,15 +497,21 @@ export async function restoreBackup(
   } catch {
     throw new Error("Incorrect passphrase or damaged backup. Current browser data was kept.");
   }
-  const previous = entries(store);
-  const replace = (values: Record<string, string>) => {
-    for (const key of Object.keys(entries(store))) store.removeItem(key);
-    for (const [key, value] of Object.entries(values)) store.setItem(key, value);
-  };
-  try {
-    replace(restored);
-  } catch {
-    replace(previous);
-    throw new Error("Not enough browser storage to restore this backup. Current data was kept.");
-  }
+  await withVaultLock(
+    "vault",
+    async () => {
+      const previous = entries(store);
+      const replace = (values: Record<string, string>) => {
+        for (const key of Object.keys(entries(store))) store.removeItem(key);
+        for (const [key, value] of Object.entries(values)) store.setItem(key, value);
+      };
+      try {
+        replace(restored);
+      } catch {
+        replace(previous);
+        throw new Error("Not enough browser storage to restore this backup. Current data was kept.");
+      }
+    },
+    store,
+  );
 }

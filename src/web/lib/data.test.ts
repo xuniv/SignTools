@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { compareVersions, groupApps, preferredId, prefillOutput, sourceFromApp, type AppItem } from "./data";
+import {
+  compareVersions,
+  groupApps,
+  preferredId,
+  prefillOutput,
+  readAppSortOrder,
+  sourceFromApp,
+  writeAppSortOrder,
+  type AppItem,
+} from "./data";
 const app = (partial: Partial<AppItem>) =>
   ({
     Id: "1",
@@ -10,6 +19,100 @@ const app = (partial: Partial<AppItem>) =>
     ...partial,
   }) as AppItem;
 describe("app library", () => {
+  test("defaults to the latest completed signing across every original version and bundle variant", () => {
+    const groups = groupApps([
+      app({
+        Id: "new-version",
+        GroupId: "com.zulu",
+        Name: "Zulu",
+        OriginalVersion: "9.0",
+        SignedBundleId: "com.zulu.one",
+        SignedAt: "2026-11-10T00:00:00Z",
+      }),
+      app({
+        Id: "recent-signing",
+        GroupId: "com.zulu",
+        Name: "Zulu",
+        OriginalVersion: "1.0",
+        SignedBundleId: "com.zulu.two",
+        SignedAt: "2026-11-25T00:00:00Z",
+      }),
+      app({
+        Id: "alpha",
+        GroupId: "com.alpha",
+        Name: "Alpha",
+        SignedAt: "2026-11-20T00:00:00Z",
+        ModTime: "2026-12-01T00:00:00Z",
+      }),
+      app({
+        Id: "new-upload",
+        GroupId: "com.new",
+        Name: "A new upload",
+        Status: 3,
+        SignedAt: "",
+        ModTime: "2026-12-02T00:00:00Z",
+      }),
+    ]);
+    expect(groups.map((group) => group.id)).toEqual(["com.zulu", "com.alpha", "com.new"]);
+    expect(groups[0]?.versions.map((version) => version.version)).toEqual(["9.0", "1.0"]);
+    expect(groups[0]?.apps).toHaveLength(2);
+    expect(groups[0]?.versions[1]?.variants[0]?.bundleId).toBe("com.zulu.two");
+  });
+  test("retains prior signing recency during a queued or failed re-sign", () => {
+    const apps = [
+      app({ Id: "ready", GroupId: "com.ready", Status: 1, SignedAt: "2026-11-21T00:00:00Z" }),
+      app({
+        Id: "queued",
+        GroupId: "com.queued",
+        Status: 3,
+        SignedAt: "2026-11-20T00:00:00Z",
+        ModTime: "2026-12-01T00:00:00Z",
+      }),
+      app({ Id: "failed", GroupId: "com.failed", Status: 2, SignedAt: "2026-11-22T00:00:00Z" }),
+    ];
+    expect(groupApps(apps).map((group) => group.id)).toEqual(["com.failed", "com.ready", "com.queued"]);
+  });
+  test("least recently signed still compares each group's latest completion and leaves unknown dates last", () => {
+    const apps = [
+      app({ Id: "a-old", GroupId: "com.a", SignedAt: "2026-11-01T00:00:00Z" }),
+      app({ Id: "a-new", GroupId: "com.a", SignedAt: "2026-11-20T00:00:00Z" }),
+      app({ Id: "b", GroupId: "com.b", SignedAt: "2026-11-10T00:00:00Z" }),
+      app({ Id: "unknown", GroupId: "com.unknown", SignedAt: "", ModTime: "2026-10-01T00:00:00Z" }),
+    ];
+    expect(groupApps(apps, "signed-oldest").map((group) => group.id)).toEqual(["com.b", "com.a", "com.unknown"]);
+  });
+  test("uses ready build dates from older servers and handles missing or malformed signing dates", () => {
+    const apps = [
+      app({ Id: "queued", Name: "Queued", GroupId: "com.queued", Status: 3, ModTime: "2026-12-01T00:00:00Z" }),
+      app({ Id: "legacy", Name: "Legacy", GroupId: "com.legacy", Status: 1 }),
+      app({ Id: "failed", Name: "Failed", GroupId: "com.failed", Status: 2, ModTime: "2026-12-02T00:00:00Z" }),
+      app({ Id: "invalid", Name: "Invalid", GroupId: "com.invalid", Status: 1, SignedAt: "invalid" }),
+      app({ Id: "missing", Name: "Missing", GroupId: "com.missing", Status: 1, ModTime: "" }),
+      app({ Id: "empty", Name: "Empty", GroupId: "com.empty", Status: 1, SignedAt: "" }),
+    ];
+    const groups = groupApps(apps);
+    expect(groups.map((group) => group.id)).toEqual([
+      "com.legacy",
+      "com.empty",
+      "com.failed",
+      "com.invalid",
+      "com.missing",
+      "com.queued",
+    ]);
+    expect(groups[0]?.lastSignedAt).toBe(Date.parse("2026-11-17T00:00:00Z"));
+    expect(groups.slice(1).every((group) => group.lastSignedAt === null)).toBe(true);
+  });
+  test("sorts names naturally and breaks equal names and dates by original identity", () => {
+    const apps = [
+      app({ Id: "ten", Name: "App 10", GroupId: "com.ten", SignedAt: "2026-11-20T00:00:00Z" }),
+      app({ Id: "two-b", Name: "App 2", GroupId: "com.b", SignedAt: "2026-11-20T00:00:00Z" }),
+      app({ Id: "two-a", Name: "App 2", GroupId: "com.a", SignedAt: "2026-11-20T00:00:00Z" }),
+    ];
+    expect(groupApps(apps, "name-asc").map((group) => group.id)).toEqual(["com.a", "com.b", "com.ten"]);
+    expect(groupApps(apps, "name-desc").map((group) => group.id)).toEqual(["com.ten", "com.a", "com.b"]);
+    expect(groupApps(apps).map((group) => group.id)).toEqual(["com.a", "com.b", "com.ten"]);
+    expect(groupApps([...apps].reverse()).map((group) => group.id)).toEqual(["com.a", "com.b", "com.ten"]);
+  });
   test("groups original identities across profiles and sorts numeric versions", () => {
     const groups = groupApps([
       app({ Id: "a", GroupId: "com.example", Version: "2.9", ProfileName: "One" }),
@@ -42,6 +145,40 @@ describe("app library", () => {
     expect(preferredId(items, null, "unknown")).toBe("a");
     expect(preferredId([], null, "")).toBe("");
   });
+});
+
+test("remembers a recognized library sorting preference and defaults invalid or older saved settings", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const saved = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+    },
+  });
+  try {
+    expect(readAppSortOrder()).toBe("signed-newest");
+    writeAppSortOrder("name-desc");
+    expect(readAppSortOrder()).toBe("name-desc");
+    writeAppSortOrder("signed-oldest");
+    expect(readAppSortOrder()).toBe("signed-oldest");
+    for (const invalid of ['"removed-option"', "null", "{}", "["]) {
+      saved.set("signtools.appSort", invalid);
+      expect(readAppSortOrder()).toBe("signed-newest");
+    }
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get: () => {
+        throw new Error("Browser storage is unavailable");
+      },
+    });
+    expect(readAppSortOrder()).toBe("signed-newest");
+    expect(() => writeAppSortOrder("name-asc")).not.toThrow();
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
 });
 test("keeps original version identity and separates signed bundle variants", () => {
   const groups = groupApps([

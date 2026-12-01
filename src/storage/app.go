@@ -25,6 +25,7 @@ const (
 	AppSignedVersion       = FSName("signed_version")
 	AppSignedBuildVersion  = FSName("signed_build_version")
 	AppSignedEncryption    = FSName("signed_encryption")
+	AppSignedAt            = FSName("signed_at")
 	AppInstallOnly         = FSName("install_only")
 	AppSignedFile          = FSName("signed")
 	AppUnsignedFile        = FSName("unsigned")
@@ -208,6 +209,9 @@ func (a *app) CaptureSignedInfo() error {
 		if err := a.SetString(field, value); err != nil {
 			return errors.WithMessagef(err, "save signed %s", field)
 		}
+	}
+	if installOnly, _ := a.GetString(AppInstallOnly); installOnly != "true" {
+		return a.SetString(AppSignedAt, stat.ModTime().UTC().Format(time.RFC3339Nano))
 	}
 	return nil
 }

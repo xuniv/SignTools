@@ -43,6 +43,17 @@ type Reporter struct {
 }
 type publicError struct{ message string }
 
+type recoverableResult struct {
+	value any
+	state any
+}
+
+// WithRecovery preserves an explicitly selected state update if the operation
+// fails or is cancelled after an external service has changed its credentials.
+// Callers must supply only the state needed to resume, never a partial artifact
+// or the operation's raw error. Ordinary failed results remain discarded.
+func WithRecovery(value, state any) any { return recoverableResult{value: value, state: state} }
+
 func (e publicError) Error() string    { return e.message }
 func PublicError(message string) error { return publicError{message} }
 
@@ -145,13 +156,17 @@ func (m *Manager) finish(id string, result any, err error, ctx context.Context) 
 	if e == nil {
 		return
 	}
+	var recovery any
+	if wrapped, ok := result.(recoverableResult); ok {
+		result, recovery = wrapped.value, wrapped.state
+	}
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		e.task.State = "cancelled"
-		e.task.Result = nil
+		e.task.Result = recovery
 		e.task.Error = "Operation cancelled."
 	} else if err != nil {
 		e.task.State = "failed"
-		e.task.Result = nil
+		e.task.Result = recovery
 		e.task.Error = "Operation failed. See the progress log for details."
 		var safe publicError
 		if errors.As(err, &safe) {

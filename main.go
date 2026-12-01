@@ -960,6 +960,9 @@ func resignApp(c echo.Context, app storage.App) error {
 	if !ok {
 		return errors.New("no builder with id " + builderId)
 	}
+	if err := storage.PreserveLastSignedTime(app); err != nil {
+		return errors.WithMessage(err, "preserve signing completion time")
+	}
 	if err := app.RemoveFile(storage.AppSignedFile); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -1096,11 +1099,18 @@ func buildAppViews() ([]assets.App, error) {
 			return nil, err
 		}
 
+		var signedAt string
+		if completed, err := storage.LastSignedTime(app); err != nil {
+			logErrApp(err, app).Msg("get signing completion time")
+		} else if !completed.IsZero() {
+			signedAt = completed.Format(time.RFC3339Nano)
+		}
 		views = append(views, assets.App{
 			Id:                   app.GetId(),
 			Status:               status,
 			Name:                 name,
 			ModTime:              modTime.UTC().Format(time.RFC3339),
+			SignedAt:             signedAt,
 			WorkflowUrl:          workflowUrl,
 			ProfileName:          profileName,
 			BundleId:             bundleId,
